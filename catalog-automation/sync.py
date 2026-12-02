@@ -29,6 +29,7 @@ def fetch(url):
 # Marcas que la hoja usa cuando una celda "no aplica" o se rompió una fórmula. No son números ni deben detener el catálogo.
 PLACEHOLDERS={'-','--','---','–','—','n/a','na','#n/a','#value!','#ref!','#div/0!','#error!'}
 MAX_SKIPPED_ROWS=5
+MAX_TONE_PHOTO_FAILURES=5
 def is_placeholder(value):return str(value or '').strip().lower() in PLACEHOLDERS
 def numeric(value):
     s=str(value or '').strip().replace('$','').replace(' ','')
@@ -39,12 +40,41 @@ def numeric(value):
     if not math.isfinite(n) or n<0:raise ValueError('Valor numérico inválido')
     return n
 
+# Encabezados de la hoja. Se aceptan aunque cambien mayúsculas, tildes, espacios o guiones bajos
+# ("Nombre ", "NOMBRE", "Precio Detal", "Categoría"), y algunos nombres equivalentes para la columna del nombre.
+REQUIRED_COLUMNS={'SKU','nombre','categoria','precio_detal','precio_mayor','stock','disponible','imagen_url'}
+KNOWN_COLUMNS=REQUIRED_COLUMNS|{'marca','tono','Nuevo','badge','imagen_url2','imagen_url3','Img4','Img5','Img6'}
+COLUMN_ALIASES={'producto':'nombre','nombreproducto':'nombre','nombredelproducto':'nombre','articulo':'nombre'}
+def header_key(name):
+    import unicodedata
+    plain=unicodedata.normalize('NFKD',str(name or '')).encode('ascii','ignore').decode().lower()
+    return re.sub(r'[\s_\-.]+','',plain)
+CANONICAL_HEADERS={**{header_key(c):c for c in KNOWN_COLUMNS},**COLUMN_ALIASES}
+def read_sheet_rows(raw):
+    rows=list(csv.reader(io.StringIO(raw.decode('utf-8-sig'))))
+    # El encabezado normalmente es la fila 1. Si alguien agregó un título o filas arriba, se busca en las
+    # primeras 10 filas la que tenga las columnas requeridas.
+    best=(-1,0)
+    for i,cells in enumerate(rows[:10]):
+        found={CANONICAL_HEADERS.get(header_key(c)) for c in cells}&REQUIRED_COLUMNS
+        if len(found)>best[1]:best=(i,len(found))
+    index=best[0] if best[1] else 0
+    header=rows[index] if rows else []
+    names=[];used=set()
+    for cell in header:
+        canonical=CANONICAL_HEADERS.get(header_key(cell))
+        if canonical and canonical not in used:names.append(canonical);used.add(canonical)
+        else:names.append(cell)
+    missing=REQUIRED_COLUMNS-used
+    if missing:
+        shown=', '.join(repr(c) for c in header if str(c).strip()) or '(ninguno)'
+        raise ValueError('Faltan columnas requeridas: '+', '.join(sorted(missing))+'. Encabezados encontrados en la hoja: '+shown)
+    if index:print(f'AVISO: el encabezado de la hoja está en la fila {index+1}; las filas de arriba se ignoran.',flush=True)
+    return [(index+2+n,dict(zip(names,cells+['']*(len(names)-len(cells))))) for n,cells in enumerate(rows[index+1:])]
+
 def products_from_csv(raw):
-    reader=csv.DictReader(io.StringIO(raw.decode('utf-8-sig')))
-    required={'SKU','nombre','categoria','precio_detal','precio_mayor','stock','disponible','imagen_url'}
-    if not required<=set(reader.fieldnames or []):raise ValueError('Faltan columnas requeridas: '+', '.join(sorted(required-set(reader.fieldnames or []))))
     products=[];seen=set();last_valid_source_category=None;skipped_rows=[]
-    for row_number,r in enumerate(reader,2):
+    for row_number,r in read_sheet_rows(raw):
         if not any(str(v or '').strip() for v in r.values()):continue
         sku=(r.get('SKU') or '').strip();name=(r.get('nombre') or '').strip()
         if not sku and not name:continue # blank formatted rows
@@ -105,7 +135,13 @@ def products_from_csv(raw):
     for p in products:families.setdefault((p['category'],norm(p['name']),norm(p['brand'])),[]).append(p)
     for family in families.values():
         ids=list(dict.fromkeys(fid for p in family for fid in p['image_ids']))
-        for p in family:p['family_images']=ids[:1] # one cover image, with explicit family reference disclaimer
+        # Foto propia de cada tono (la primera imagen de su fila). Solo se usa cuando la familia tiene al menos
+        # dos tonos con fotos distintas; en ese caso la ficha muestra primero las fotos de los tonos.
+        firsts=list(dict.fromkeys(p['image_ids'][0] for p in family if p['image_ids']))
+        tone_photos=len(family)>1 and len(firsts)>=2
+        for p in family:
+            p['family_images']=ids[:1] # one cover image, with explicit family reference disclaimer
+            p['tone_image']=p['image_ids'][0] if tone_photos and p['image_ids'] else ''
     return products
 
 def image_url(fid,width):return fid if fid.startswith('https://') else 'https://drive.google.com/thumbnail?id='+urllib.parse.quote(fid)+'&sz=w'+str(width)
@@ -114,6 +150,10 @@ def photo(fid,width):
     with Image.open(io.BytesIO(data)) as src:
         im=ImageOps.exif_transpose(src).convert('RGB');im.load()
     return im
+
+def tone_photo_ids(products):
+    covers={fid for p in products for fid in p['family_images']}
+    return sorted({p['tone_image'] for p in products if p.get('tone_image')}-covers)
 
 def inspect_photos(products,work):
     ids=sorted({fid for p in products for fid in p['family_images']})
@@ -127,19 +167,38 @@ def inspect_photos(products,work):
         for i,(fid,h) in enumerate(pool.map(one,ids),1):
             hashes[fid]=h
             if i%50==0 or i==len(ids):print(f'Fotos comprobadas: {i}/{len(ids)}',flush=True)
-    return ids,hashes
+    # Fotos de tonos: un enlace roto no detiene el catálogo (ese tono sale sin miniatura). Pero si fallan
+    # muchas a la vez es casi seguro un bloqueo temporal de Drive: se detiene y se conserva la publicación.
+    tones=tone_photo_ids(products);failed=[]
+    def tone(fid):
+        try:return one(fid)
+        except Exception:return fid,None
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        for i,(fid,h) in enumerate(pool.map(tone,tones),1):
+            if h:hashes[fid]=h
+            else:failed.append(fid)
+            if i%50==0 or i==len(tones):print(f'Fotos de tonos comprobadas: {i}/{len(tones)}',flush=True)
+    if len(failed)>max(MAX_TONE_PHOTO_FAILURES,len(tones)*.05):
+        raise ValueError(f'No se pudieron leer {len(failed)} fotos de tonos; puede ser un bloqueo temporal de Drive. Se conserva la publicación anterior.')
+    for fid in failed:print(f'AVISO: no se pudo leer la foto de un tono ({fid}); ese tono se muestra sin miniatura.',flush=True)
+    return ids+[fid for fid in tones if fid in hashes],hashes
 
-def download_photos(ids,work):
-    dest=work/'photos';dest.mkdir(parents=True,exist_ok=True)
+def download_photos(ids,work,light=()):
+    # light: fotos de tonos. Se muestran como miniaturas, así que basta una resolución menor, y un fallo no
+    # detiene el catálogo (el tono sale sin miniatura).
+    dest=work/'photos';dest.mkdir(parents=True,exist_ok=True);light=set(light)
     def one(fid):
-        try:im=photo(fid,1600)
-        except Exception as e:raise ValueError('No se pudo descargar la imagen en alta resolución: '+fid) from e
+        try:im=photo(fid,700 if fid in light else 1600)
+        except Exception as e:
+            if fid in light:
+                print(f'AVISO: no se pudo descargar la foto de un tono ({fid}); ese tono se muestra sin miniatura.',flush=True);return None
+            raise ValueError('No se pudo descargar la imagen en alta resolución: '+fid) from e
         path=dest/(digest(fid.encode())+'.png');im.save(path,optimize=True)
         return {'id':fid,'path':str(path.resolve()),'width':im.width,'height':im.height}
     result=[]
     with ThreadPoolExecutor(max_workers=8) as pool:
         for i,item in enumerate(pool.map(one,ids),1):
-            result.append(item)
+            if item:result.append(item)
             if i%50==0 or i==len(ids):print(f'Fotos descargadas: {i}/{len(ids)}',flush=True)
     (work/'photo-quality.json').write_bytes(encoded(result))
 
@@ -283,7 +342,7 @@ def main():
     fingerprint=digest(encoded({'products':products,'images':photos,'generator':code_hash}))
     if fingerprint==previous.get('fingerprint') and not args.force and published_matches(client,bucket,previous):
         print('Sin cambios: se conserva el PDF publicado.');return
-    download_photos(ids,work);(work/'products.json').write_bytes(encoded(products))
+    download_photos(ids,work,light=tone_photo_ids(products));(work/'products.json').write_bytes(encoded(products))
     subprocess.run([sys.executable,str(ROOT/'build.py')],env={**os.environ,'CATALOG_WORKDIR':str(work)},check=True)
     # Validación estricta (qpdf): MuPDF perdona errores que Adobe y los visores móviles no. Si hace falta se repara
     # (y se avisa en el registro); si no se puede dejar válido, se detiene y se conserva la publicación anterior.

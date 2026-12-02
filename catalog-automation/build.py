@@ -11,6 +11,9 @@ from reportlab import rl_config
 rl_config.useA85=False
 from reportlab.lib.colors import HexColor
 from reportlab.pdfbase import pdfmetrics
+from reportlab.platypus import Paragraph
+from reportlab.lib.styles import ParagraphStyle
+from xml.sax.saxutils import escape
 R=Path(__file__).resolve().parent
 FRAME_STROKE='#E6C6D1'
 FRAME_SHADOW='#F1E8EB'
@@ -73,9 +76,104 @@ def shown_name(p):return p.get('_display_name') or p['name']
 def shown_tone(q,family):
  tone=q.get('_tone',q['tone']) or ('Sin tono indicado' if len(family)>1 else 'Única')
  return tone[:-2] if tone.endswith('.0') else tone
-F=[];_recent_families=[]
+# ---------------------------------------------------------------------------------------------------------
+# Una sola página por producto. Se prueban tamaños de tabla de más cómodo a más compacto y se usa el primero
+# en el que todo cabe: (columnas, alto de fila, letra del tono[, letra del precio]). La primera opción es el
+# diseño de siempre y solo se usa en familias pequeñas, así esas fichas no cambian.
+# Si el producto tiene fotos distintas por tono, primero se muestran esas fotos (con el nombre del tono) y
+# debajo la lista completa de tonos. Si ni lo más compacto cabe, se usa la foto única; y solo como último
+# recurso se reparte en páginas de continuación, como antes (se avisa en el registro).
+TABLE_SAME=[(1,21,15),(1,18,13),(2,18,12),(2,15,10.5),(2,13,9),(3,13,8.5),(4,12,7.5)]
+TABLE_DIFF=[(1,40,15,14),(1,32,12,11),(2,30,11,9.5),(2,25,9.5,8.5),(3,24,8.5,7.5),(4,20,7.5,6.5)]
+MIN_TABLE_FONT=6.5
+PAGE_W,PAGE_H=560,700
+CONTENT_X,CONTENT_W=28,PAGE_W-56
+MIN_THUMB=52
+SMALL_THUMB=40
+READABLE_FONT=9
+THUMB_GAP=8
+def title_height(p):
+ para=Paragraph(escape(str(label(shown_name(p)))).replace('\n','<br/>'),ParagraphStyle('t',fontName='Karma-Medium',fontSize=24,leading=24*1.12))
+ return para.wrap(CONTENT_W,PAGE_H)[1]
+def tone_gallery(f):
+ groups=collections.OrderedDict()
+ for q in f:
+  path=PH.get(q.get('tone_image') or '')
+  if path:groups.setdefault(path,[]).append(q)
+ return list(groups.items()) if len(groups)>=2 else []
+def thumb_label_height(s):return 13 if s>=70 else 11
+def best_grid(m,W,H,gap=THUMB_GAP):
+ best=None
+ for cols in range(1,min(m,10)+1):
+  rows=math.ceil(m/cols)
+  sw=(W-(cols-1)*gap)/cols
+  s=min(sw,250)
+  for _ in range(2):
+   s=min(s,(H-rows*thumb_label_height(s)-(rows-1)*gap)/rows)
+  if s<=0:continue
+  if best is None or s>best['s']+0.5:best={'cols':cols,'rows':rows,'s':s}
+ return best
+def price_line(q):
+ return 'Detal '+(money(q['retail']) if q['retail'] else 'Consultar')+' · Mayor '+(money(q['wholesale']) if q['wholesale'] else 'Consultar')
+def cell_metrics(cols,fs):
+ # Ancho de cada columna y espacio disponible para el nombre del tono (se descuenta el estado y el SKU invisible).
+ cw=(CONTENT_W-(cols-1)*16)/cols;status_fs=min(11,fs+1);hidden=4 if cols>2 else 6
+ sku_w=pdfmetrics.stringWidth('SKU-00000','Arsenal-Regular',hidden)+8
+ tone_w=cw-pdfmetrics.stringWidth('Disponible','Arsenal-Bold',status_fs)-sku_w-6
+ return cw,status_fs,hidden,tone_w
+def table_is_legible(f,cfg,same):
+ # En varias columnas, cada tono debe caer completo en su celda con letra de al menos 6,5 pt; si no, se prueba
+ # la siguiente opción. Así nunca se monta un nombre sobre el estado.
+ cols=cfg[0]
+ if cols==1:return True
+ cw,_,_,tone_w=cell_metrics(cols,cfg[2])
+ if any(pdfmetrics.stringWidth(shown_tone(q,f),'Arsenal-Regular',MIN_TABLE_FONT)>tone_w for q in f):return False
+ if not same and any(pdfmetrics.stringWidth(price_line(q),'Arsenal-Bold',MIN_TABLE_FONT)>cw for q in f):return False
+ return True
+def layout_plan(f,allow_gallery=True):
+ n=len(f);same=len({(q['retail'],q['wholesale']) for q in f})==1
+ gallery_top=PAGE_H-85-13-title_height(f[0])-12
+ photos=tone_gallery(f) if allow_gallery else []
+ configs=TABLE_SAME if same else TABLE_DIFF
+ # Con fotos de tonos se prioriza que la lista se lea bien (letra de 9 pt o más) antes que el tamaño de las
+ # miniaturas: primero miniaturas normales, luego más pequeñas, y solo al final letra más pequeña.
+ if photos:passes=[(READABLE_FONT,MIN_THUMB),(READABLE_FONT,SMALL_THUMB),(0,SMALL_THUMB)]
+ else:passes=[(0,None)]
+ for min_font,min_thumb in passes:
+  plan=_try_configs(f,configs,same,n,gallery_top,photos,min_font,min_thumb)
+  if plan:return plan
+ if photos:return layout_plan(f,allow_gallery=False)
+ return None
+def _try_configs(f,configs,same,n,gallery_top,photos,min_font,min_thumb):
+ for i,cfg in enumerate(configs):
+  if cfg[2]<min_font:continue
+  if i==0 and n>(8 if same else 6):continue
+  cols=cfg[0]
+  if cols>1 and n<=cols:continue
+  if not table_is_legible(f,cfg,same):continue
+  rows=math.ceil(n/cols);table_h=24+rows*cfg[1];price_h=62 if same else 15
+  base=73 if i==0 else 52
+  gy=base+table_h+price_h+21;gh=gallery_top-gy
+  plan={'same':same,'config':cfg,'level':i,'rows':rows,'gy':gy,'gh':gh,'photos':photos,'grid':None}
+  if photos:
+   grid=best_grid(len(photos),CONTENT_W-20,gh-20)
+   if grid and grid['s']>=min_thumb:plan['grid']=grid;return plan
+  elif gh>=(150 if i==0 else 110):return plan
+ return None
+F=[];_recent_families=[];FALLBACKS=[]
 for family in _families.values():
- chunks=[family[i:i+6] for i in range(0,len(family),6)]
+ plan=layout_plan(family)
+ if plan:
+  if tone_gallery(family) and not plan['photos']:FALLBACKS.append(('sin miniaturas de tonos',family[0]['sku'],len(family)))
+  for q in family:q['_layout']=plan
+  chunks=[family]
+ else:
+  FALLBACKS.append(('en varias páginas',family[0]['sku'],len(family)))
+  chunks=[family[i:i+6] for i in range(0,len(family),6)]
+  for part in chunks:
+   part_plan=layout_plan(part,allow_gallery=False)
+   if part is chunks[0] and part_plan is None:raise ValueError(('La ficha no cabe ni en varias páginas',family[0]['sku']))
+   for q in part:q['_layout']=part_plan
  for part_index,chunk in enumerate(chunks):
   for q in chunk:
    q['_family_part']=part_index+1
@@ -114,7 +212,7 @@ class Edition(Catalog):
   self.text(w-160,17,'Índice',9,color=DARK);self.c.linkRect('','index',(w-166,8,w-119,29),thickness=0)
   self.text(w-108,17,'Novedades',9,color=DARK);self.c.linkRect('','news',(w-112,8,w-48,29),thickness=0)
   self.c.showPage()
- def img(self,path,x,y,w,h,cover=False,r=0):
+ def img(self,path,x,y,w,h,cover=False,r=0,max_px=1200):
   if not path:return
   # Marco uniforme para todas las fotografías: sombra muy suave, fondo blanco,
   # borde rosa empolvado y esquinas redondeadas. La foto se mantiene en modo
@@ -131,14 +229,16 @@ class Edition(Catalog):
   ix,iy,iw,ih=x+pad,y+pad,w-2*pad,h-2*pad
   if iw<=0 or ih<=0:
    self.c.restoreState();return
-  if path not in self.reader_cache:
+  key=path if max_px==1200 else (path,max_px)
+  if key not in self.reader_cache:
    source=Image.open(path)
    # Mobile-friendly PDF: 1200 px is sufficient for the 560 pt page layout,
    # while quality 82 noticeably reduces transfer size on slower mobile networks.
+   # Las miniaturas de tonos usan menos píxeles (max_px) para no inflar el PDF.
    if source.mode not in ('RGB','L'):source=source.convert('RGB')
-   buf=io.BytesIO();source.thumbnail((1200,1200),Image.Resampling.LANCZOS);source.save(buf,format='JPEG',quality=82,optimize=True,subsampling=2);buf.seek(0)
-   reader=ImageReader(buf);self.reader_cache[path]=(reader,source.size)
-  reader,(iw0,ih0)=self.reader_cache[path];scale=min(iw/iw0,ih/ih0);dw,dh=iw0*scale,ih0*scale
+   buf=io.BytesIO();source.thumbnail((max_px,max_px),Image.Resampling.LANCZOS);source.save(buf,format='JPEG',quality=82,optimize=True,subsampling=2);buf.seek(0)
+   reader=ImageReader(buf);self.reader_cache[key]=(reader,source.size)
+  reader,(iw0,ih0)=self.reader_cache[key];scale=min(iw/iw0,ih/ih0);dw,dh=iw0*scale,ih0*scale
   draw_x,draw_y=ix+(iw-dw)/2,iy+(ih-dh)/2
   clip=self.c.beginPath();clip.roundRect(ix,iy,iw,ih,max(1,radius-pad))
   self.c.clipPath(clip,stroke=0)
@@ -154,12 +254,12 @@ class Edition(Catalog):
     if isinstance(obj,PDFImageXObject) and obj.colorSpace=='DeviceRGB' and (obj.width,obj.height)==size and getattr(obj,'smask',None):
      obj.streamContent=zlib.compress(rgb*(obj.width*obj.height));obj._filters=('FlateDecode',)
    self.logo_colored=True
- def hidden_sku(self,x,y,sku):
+ def hidden_sku(self,x,y,sku,size=8):
   # Modo de texto 3 = invisible (como la capa de texto de un PDF escaneado). La cliente no lo ve, pero la
   # verificación automática y el buscador del lector (Ctrl+F "SKU-00123") lo siguen encontrando.
   # saveState/restoreState y el regreso al modo 0 evitan que el resto del texto de la página quede invisible.
   self.c.saveState()
-  t=self.c.beginText(x,y);t.setTextRenderMode(3);t.setFont('Arsenal-Regular',8);t.textOut(sku);t.setTextRenderMode(0)
+  t=self.c.beginText(x,y);t.setTextRenderMode(3);t.setFont('Arsenal-Regular',size);t.textOut(sku);t.setTextRenderMode(0)
   self.c.drawText(t);self.c.restoreState()
  def emoji(self,name,x,y,size=23):
   self.c.drawImage(str(ASSETS/('emoji-'+name+'.png')),x,y,size,size,mask='auto')
@@ -282,37 +382,89 @@ class Edition(Catalog):
   self.text(270,69,'Precio y disponibilidad sujetos a confirmación al hacer el pedido.',10,color=MUTED,align='center')
   self.qa.append({'page':self.page,'skus':[q['sku'] for q in f],'category':p['category'],'image':False,'images_drawn':0,'continuation':True,'family_part':part,'family_parts':parts,'lowest_y':y,'image_height':0})
   self.footer()
+ def fit_text(self,text,width,size,font='Arsenal-Regular',minimum=6):
+  return max(minimum,min(size,width/max(pdfmetrics.stringWidth(text,font,1),1)))
+ def tone_grid(self,f,plan,gx,gy,gw,gh):
+  grid=plan['grid'];photos=plan['photos'];cols,rows,s=grid['cols'],grid['rows'],grid['s']
+  lab=thumb_label_height(s);fs=9.5 if s>=70 else 8
+  total_h=rows*(s+lab)+(rows-1)*THUMB_GAP
+  top=gy+gh-(gh-total_h)/2
+  for i,(path,tones) in enumerate(photos):
+   row,col=divmod(i,cols)
+   in_row=min(cols,len(photos)-row*cols)
+   row_w=in_row*s+(in_row-1)*THUMB_GAP
+   tx=gx+(gw-row_w)/2+col*(s+THUMB_GAP)
+   ty=top-row*(s+lab+THUMB_GAP)-s
+   self.img(path,tx,ty,s,s,r=8,max_px=int(min(1200,max(320,s*2.2))))
+   name=' / '.join(shown_tone(q,f) for q in tones)
+   available=any(q['available'] for q in tones)
+   if not available:name+=' · agotado'
+   size=self.fit_text(name,s,fs)
+   while size<=6 and pdfmetrics.stringWidth(name,'Arsenal-Regular',6)>s and len(name)>4:name=name[:-2].rstrip()+'…'
+   self.text(tx+s/2,ty-lab+3,name,size,'Arsenal-Regular',INK if available else MUTED,'center')
+ def tone_rows(self,f,plan,x,y,tw):
+  same=plan['same'];cfg=plan['config'];cols=cfg[0];rowh=cfg[1];fs=cfg[2];rows=plan['rows']
+  if plan['level']==0 or cols==1 and same:
+   # Diseño de siempre (una columna).
+   for q in f:
+    tone=shown_tone(q,f)
+    tx=x;maxwidth=tw*.71
+    size=min(fs,maxwidth/max(pdfmetrics.stringWidth(tone,'Arsenal-Regular',1),1))
+    self.text(tx,y,tone,size,color=INK)
+    # El SKU va invisible justo después del tono, en la misma línea, para que se lea como "tono SKU-00123".
+    self.hidden_sku(tx+pdfmetrics.stringWidth(tone,'Arsenal-Regular',size)+10,y,q['sku'])
+    self.text(x+tw,y,'Disponible' if q['available'] else 'AGOTADO',12 if fs>=15 else 11,'Arsenal-Bold',DARK if q['available'] else MUTED,'right')
+    if not same:
+     if plan['level']==0:
+      self.text(x,y-18,'Detal '+(money(q['retail']) if q['retail'] else 'Consultar'),14,'Arsenal-Bold',DARK)
+      self.text(x+tw*.5,y-18,'Mayor '+(money(q['wholesale']) if q['wholesale'] else 'Consultar'),14,'Arsenal-Bold',DARK)
+     else:
+      self.text(x,y-rowh*.47,'Detal '+(money(q['retail']) if q['retail'] else 'Consultar')+' · Mayor '+(money(q['wholesale']) if q['wholesale'] else 'Consultar'),cfg[3],'Arsenal-Bold',DARK)
+    y-=rowh
+   return y
+  gap=16;cw,status_fs,hidden,tone_w=cell_metrics(cols,fs)
+  for i,q in enumerate(f):
+   col,row=divmod(i,rows)
+   cx=x+col*(cw+gap);cy=y-row*rowh
+   status='Disponible' if q['available'] else 'AGOTADO'
+   tone=shown_tone(q,f)
+   size=self.fit_text(tone,tone_w,fs,minimum=MIN_TABLE_FONT)
+   self.text(cx,cy,tone,size,color=INK)
+   self.hidden_sku(cx+pdfmetrics.stringWidth(tone,'Arsenal-Regular',size)+5,cy,q['sku'],hidden)
+   self.text(cx+cw,cy,status,status_fs,'Arsenal-Bold',DARK if q['available'] else MUTED,'right')
+   if not same:
+    line=price_line(q)
+    self.text(cx,cy-rowh*.47,line,self.fit_text(line,cw,cfg[3],'Arsenal-Bold',MIN_TABLE_FONT),'Arsenal-Bold',DARK)
+  return y-rows*rowh
  def product(self,f):
   p=f[0]
   if p.get('_family_continuation',False):return self.product_continuation(f)
   w,h=self.w,self.h;self.start('product-'+p['sku'])
   if self.page==self.starts[p['category']]:self.c.bookmarkPage('category-'+p['category']);self.c.addOutlineEntry(p['category'],'category-'+p['category'],0,False)
   self.head(p['category'])
-  if self.desktop:x,top,tw=572,h-106,360
-  else:x,top,tw=28,h-85,w-56
+  plan=p['_layout']
+  x,top,tw=28,h-85,w-56
   self.text(x,top,p['brand'] or 'BYFLY MAKEUP',10,'Arsenal-Bold',DARK)
   tags=[]
   if any(q['new'] or q['sku'] in NEWS_SKUS for q in f):tags.append('NOVEDAD')
   if p['imported']:tags.append('IMPORTADO')
   if tags:self.text(w-28,h-76,' · '.join(tags),9,'Arsenal-Bold',DARK,'right')
-  size=23 if self.desktop else 24
+  size=24
   tb=self.para(x,top-13,label(shown_name(p)),tw,size,'Karma-Medium',INK,size*1.12)
-  same=len(set((q['retail'],q['wholesale']) for q in f))==1
-  rowh=(18 if len(f)>8 else 21) if same else 40
-  table_h=24+len(f)*rowh
-  price_h=62 if same else 15
-  if self.desktop:gx,gy,gw,gh=28,83,516,h-164;info_top=tb-24
-  else:
-   gallery_top=tb-12;gy=73+table_h+price_h+21;gx,gw,gh=28,w-56,gallery_top-gy;info_top=gy-17
-  if gh<150:raise ValueError(('Photo space',p['sku'],gh))
+  same=plan['same']
+  gallery_top=tb-12;gy=plan['gy'];gx,gw,gh=28,w-56,gallery_top-gy;info_top=gy-17
+  if abs(gh-plan['gh'])>0.5:raise ValueError(('Plan de página no coincide',p['sku'],gh,plan['gh']))
+  if gh<(SMALL_THUMB if plan['grid'] else 110 if plan['level'] else 150):raise ValueError(('Photo space',p['sku'],gh))
   self.box(gx,gy,gw,gh,'#FEEBEE',r=12)
   paths=self.group_photos(f)
-  if not paths:
+  if plan['grid']:
+   self.tone_grid(f,plan,gx,gy,gw,gh);drawn=len(plan['photos'])
+  elif not paths:
    self.img(str(ASSETS/'isotipo.png'),gx+gw/2-35,gy+gh/2,70,70)
-   self.text(gx+gw/2,gy+gh/2-27,'Fotografía pendiente',13,color=MUTED,align='center')
+   self.text(gx+gw/2,gy+gh/2-27,'Fotografía pendiente',13,color=MUTED,align='center');drawn=0
   else:
    # Keep product fully visible: contain, never crop or fabricate packaging.
-   self.img(paths[0],gx+7,gy+7,gw-14,gh-14,r=8)
+   self.img(paths[0],gx+7,gy+7,gw-14,gh-14,r=8);drawn=1
   if not any(q['available'] for q in f):
    self.box(gx+12,gy+gh-32,83,21,DARK,r=6);self.text(gx+53,gy+gh-25,'AGOTADO',10,'Arsenal-Bold','#FFFFFF','center')
   y=info_top
@@ -322,28 +474,20 @@ class Edition(Catalog):
     self.text(x+offset,y,t,9,'Arsenal-Bold',MUTED);self.text(x+offset,y-26,money(price) if price>0 else 'Consultar',24,'Arsenal-Bold',DARK)
    y-=55
   else:self.text(x,y,'PRECIOS POR VARIANTE · COP',9,'Arsenal-Bold',DARK);y-=18
-  columns=[(0,'TONO / VARIANTE'),(tw,'ESTADO')]
-  for xx,title in columns:self.text(x+xx,y,title,10,'Arsenal-Bold',MUTED,'right' if xx==tw else 'left')
+  cols=plan['config'][0]
+  if cols==1:
+   for xx,title in [(0,'TONO / VARIANTE'),(tw,'ESTADO')]:self.text(x+xx,y,title,10,'Arsenal-Bold',MUTED,'right' if xx==tw else 'left')
+  else:
+   cw=(tw-(cols-1)*16)/cols
+   for c in range(cols):
+    if c*plan['rows']>=len(f):break
+    self.text(x+c*(cw+16),y,'TONO / VARIANTE',9,'Arsenal-Bold',MUTED);self.text(x+c*(cw+16)+cw,y,'ESTADO',9,'Arsenal-Bold',MUTED,'right')
   y-=20
-  for q in f:
-   tone=shown_tone(q,f)
-   tx=x;maxwidth=tw*.71
-   fs=min(13 if len(f)>8 else 15,maxwidth/max(pdfmetrics.stringWidth(tone,'Arsenal-Regular',1),1))
-   self.text(tx,y,tone,fs,color=INK)
-   # El SKU va invisible justo después del tono, en la misma línea, para que se lea como "tono SKU-00123".
-   self.hidden_sku(tx+pdfmetrics.stringWidth(tone,'Arsenal-Regular',fs)+10,y,q['sku'])
-   self.text(x+tw,y,'Disponible' if q['available'] else 'AGOTADO',11 if len(f)>8 else 12,'Arsenal-Bold',DARK if q['available'] else MUTED,'right')
-   if not same:
-    self.text(x,y-18,'Detal '+(money(q['retail']) if q['retail'] else 'Consultar'),14,'Arsenal-Bold',DARK)
-    self.text(x+tw*.5,y-18,'Mayor '+(money(q['wholesale']) if q['wholesale'] else 'Consultar'),14,'Arsenal-Bold',DARK)
-   y-=rowh
-  if self.desktop and len(paths)>1 and y>220:
-   for i,path in enumerate(paths[1:3]):self.img(path,x+i*(tw/2+5),88,tw/2-8,min(170,y-112),r=8)
+  y=self.tone_rows(f,plan,x,y,tw)
   if y<54:raise ValueError(('Table overflow',p['sku'],y))
-  if len(f)>1:self.text(gx,gy-12 if self.desktop else 49,'Imagen de referencia de la familia; verifica el tono en la lista.',9,color=MUTED)
-  elif self.desktop:self.text(gx,gy-12,'Imagen de referencia del producto.',9,color=MUTED)
-  if self.desktop:self.text(x,55,'Precios y disponibilidad sujetos a confirmación.',9,color=MUTED)
-  self.qa.append({'page':self.page,'skus':[q['sku'] for q in f],'category':p['category'],'image':bool(paths),'images_drawn':1 if paths else 0,'continuation':False,'family_part':p.get('_family_part',1),'family_parts':p.get('_family_parts',1),'lowest_y':y,'image_height':gh})
+  if plan['grid']:self.text(gx,49,'Fotos de referencia por tono; confirma la disponibilidad en la lista.',9,color=MUTED)
+  elif len(f)>1:self.text(gx,49,'Imagen de referencia de la familia; verifica el tono en la lista.',9,color=MUTED)
+  self.qa.append({'page':self.page,'skus':[q['sku'] for q in f],'category':p['category'],'image':bool(drawn),'images_drawn':drawn,'continuation':False,'family_part':p.get('_family_part',1),'family_parts':p.get('_family_parts',1),'lowest_y':y,'image_height':gh,'layout_level':plan['level'],'columns':cols,'tone_photos':len(plan['photos']) if plan['grid'] else 0})
   self.footer()
  def closing(self):
   self.start('contact','Contacto');w,h=self.w,self.h;self.brand(w/2-110,h-145,220)
@@ -370,4 +514,5 @@ if __name__=='__main__':
                 'last_added_sku':max(family,key=addition_order)['sku'],
                 'skus':[q['sku'] for q in family]} for family in NEW]
  (SOURCE/'news.json').write_text(json.dumps(news_payload,ensure_ascii=False))
+ for reason,sku,n in FALLBACKS:print(f'AVISO: la familia de {sku} ({n} tonos) quedó {reason} porque no cabe en una página.',flush=True)
  print(json.dumps({'pages':c.page,'references':len(P),'news_families':len(NEW),'latest_news_skus':[x['last_added_sku'] for x in news_payload], 'bytes':(SOURCE/'ByFly_Catalogo.pdf').stat().st_size}))

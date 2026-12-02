@@ -63,7 +63,8 @@ class SyncTests(unittest.TestCase):
             work=Path(td);p=sync.products_from_csv(source([row(SKU=f'SKU-{i:05}') for i in range(1,15)]))
             (work/'products.json').write_bytes(sync.encoded(p));(work/'photo-quality.json').write_text('[]')
             subprocess.run([sys.executable,str(sync.ROOT/'build.py')],env={**os.environ,'CATALOG_WORKDIR':td},check=True,capture_output=True)
-            report=sync.verify(work,p);self.assertEqual(report['references'],14);self.assertEqual(report['pages'],9)
+            # Portada, Novedades, Cómo comprar, Antes de comprar, Índice, 1 ficha con los 14 tonos y Contacto.
+            report=sync.verify(work,p);self.assertEqual(report['references'],14);self.assertEqual(report['pages'],7)
     def test_latest_six_families_appear_in_news_without_new_flag(self):
         import os,subprocess,sys
         import fitz
@@ -79,7 +80,7 @@ class SyncTests(unittest.TestCase):
             for i in range(3,9):self.assertIn(f'producto reciente {i}'.lower(),news_text.lower())
             self.assertNotIn('Producto Reciente 1',news_text);self.assertNotIn('Producto Reciente 2',news_text)
 
-    def test_large_family_continuations_do_not_repeat_photo(self):
+    def test_large_family_fits_on_one_page_without_repeating_photo(self):
         import os,subprocess,sys
         from PIL import Image
         with tempfile.TemporaryDirectory() as td:
@@ -92,12 +93,11 @@ class SyncTests(unittest.TestCase):
             subprocess.run([sys.executable,str(sync.ROOT/'build.py')],env={**os.environ,'CATALOG_WORKDIR':td},check=True,capture_output=True)
             qa=json.loads((work/'layout.json').read_text())
             product_pages=[item for item in qa if 'skus' in item]
-            self.assertEqual([len(item['skus']) for item in product_pages],[6,6,2])
-            self.assertEqual([item['continuation'] for item in product_pages],[False,True,True])
-            self.assertEqual([item['family_part'] for item in product_pages],[1,2,3])
-            self.assertEqual([item['images_drawn'] for item in product_pages],[1,0,0])
-            self.assertEqual(len({sku for item in product_pages for sku in item['skus']}),14)
-            report=sync.verify(work,products)
+            # Todos los tonos en una sola página (antes eran 3 páginas: 6 + 6 + 2).
+            self.assertEqual([len(item['skus']) for item in product_pages],[14])
+            self.assertEqual([item['continuation'] for item in product_pages],[False])
+            self.assertEqual([item['images_drawn'] for item in product_pages],[1])
+            report=sync.verify(work,products);self.assertEqual(report['references'],14)
             self.assertEqual(report['references'],14)
             import fitz
             doc=fitz.open(work/sync.PDF)
@@ -136,6 +136,74 @@ class SyncTests(unittest.TestCase):
             text=doc[page['page']-1].get_text()
             for tone in ('FRESA','COCO','UVA'):self.assertIn(tone,text.upper())
             self.assertIn('GLOSS MIMOSA',text.upper())
+
+    def test_headers_tolerate_case_accents_spaces_and_title_rows(self):
+        # La hoja puede cambiar "nombre" por "Nombre ", "NOMBRE", "Categoría" o "Precio Detal", o tener un título arriba.
+        header=['SKU','Nombre ','MARCA','Categoría','Precio Detal','precio mayor','Stock','Disponible','Imagen_URL','Tono']
+        data=['SKU-00001','Base Matte','Kiko','Piel','44.000','36000','2','si','','Natural']
+        for rows in ([header,data],[['Catálogo ByFly'],[],header,data],[[h if h!='Nombre ' else 'Producto' for h in header],data]):
+            f=io.StringIO();csv.writer(f).writerows(rows)
+            p=sync.products_from_csv(f.getvalue().encode())
+            self.assertEqual(len(p),1);self.assertEqual(p[0]['name'],'Base Matte');self.assertEqual(p[0]['tone'],'Natural')
+            self.assertEqual(p[0]['retail'],44000);self.assertEqual(p[0]['brand'],'Kiko')
+
+    def test_missing_column_error_lists_headers_found(self):
+        f=io.StringIO();csv.writer(f).writerows([['SKU','Titulo','categoria','precio_detal','precio_mayor','stock','disponible','imagen_url'],['SKU-00001','x','Piel','1','1','1','si','']])
+        with self.assertRaises(ValueError) as e:sync.products_from_csv(f.getvalue().encode())
+        self.assertIn('Faltan columnas requeridas: nombre',str(e.exception));self.assertIn("'Titulo'",str(e.exception))
+
+    def test_tone_photo_only_when_family_has_two_different_photos(self):
+        d=lambda x:f'https://drive.google.com/file/d/{x}/view'
+        p=sync.products_from_csv(source([row(SKU='SKU-00001',nombre='POLVO',tono='01',imagen_url=d('a')),row(SKU='SKU-00002',nombre='POLVO',tono='02',imagen_url=d('b')),
+            row(SKU='SKU-00003',nombre='POLVO',tono='03'),row(SKU='SKU-00004',nombre='BASE',tono='1',imagen_url=d('c')),row(SKU='SKU-00005',nombre='BASE',tono='2',imagen_url=d('c')),
+            row(SKU='SKU-00006',nombre='RUBOR',imagen_url=d('e'))]))
+        self.assertEqual([x['tone_image'] for x in p],['a','b','','','',''])
+        self.assertEqual(sync.tone_photo_ids(p),['b'])  # 'a' ya se descarga como portada
+
+    def test_tone_photos_appear_first_and_all_tones_fit_on_one_page(self):
+        import fitz
+        d=lambda x:f'https://drive.google.com/file/d/{x}/view'
+        rows=[row(SKU=f'SKU-{i:05}',nombre='ESMALTE GEL',tono=f'Color {i:02}',imagen_url=d(f'c{i}'),stock='0' if i==3 else '2') for i in range(1,15)]
+        with tempfile.TemporaryDirectory() as td:
+            work,products,pages=self._build_with_photos(td,rows,[f'c{i}' for i in range(1,15)])
+            self.assertEqual(len(pages),1);page=pages[0]
+            self.assertEqual(len(page['skus']),14);self.assertEqual(page['tone_photos'],14);self.assertEqual(page['images_drawn'],14)
+            report=sync.verify(work,products);self.assertEqual(report['references'],14)
+            text=fitz.open(work/sync.PDF)[page['page']-1].get_text()
+            self.assertIn('Color 03 · agotado',text)
+            # Las fotos (con su nombre) van antes que la lista de tonos.
+            self.assertLess(text.index('Color 14'),text.index('TONO / VARIANTE'))
+
+    def test_very_large_family_still_uses_one_page(self):
+        d=lambda x:f'https://drive.google.com/file/d/{x}/view'
+        rows=[row(SKU=f'SKU-{i:05}',nombre='BRILLO MINI',tono=f'Sabor {i}',imagen_url=d(f'b{i}'),precio_detal=str(15000+(i%3)*1000)) for i in range(1,61)]
+        with tempfile.TemporaryDirectory() as td:
+            work,products,pages=self._build_with_photos(td,rows,[f'b{i}' for i in range(1,61)])
+            self.assertEqual([len(x['skus']) for x in pages],[60])
+            report=sync.verify(work,products);self.assertEqual(report['references'],60)
+
+    def test_broken_tone_photo_does_not_stop_the_catalog(self):
+        from PIL import Image
+        with tempfile.TemporaryDirectory() as td:
+            def photo(fid,width):
+                if fid=='roto':raise OSError('404')
+                return Image.new('RGB',(40,40),(200,100,120))
+            with patch('sync.photo',side_effect=photo):
+                sync.download_photos(['portada','roto','ok'],Path(td),light={'roto','ok'})
+                saved=[x['id'] for x in json.loads((Path(td)/'photo-quality.json').read_text())]
+                self.assertEqual(sorted(saved),['ok','portada'])
+                with self.assertRaises(ValueError):sync.download_photos(['roto'],Path(td))  # una portada rota sí detiene
+
+    def test_many_broken_tone_photos_keep_previous_publication(self):
+        from PIL import Image
+        d=lambda x:f'https://drive.google.com/file/d/{x}/view'
+        rows=[row(SKU=f'SKU-{i:05}',nombre='POLVO',tono=str(i),imagen_url=d(f't{i}')) for i in range(1,12)]
+        products=sync.products_from_csv(source(rows))
+        def photo(fid,width):
+            if fid!='t1':raise OSError('Drive bloqueado')
+            return Image.new('RGB',(40,40),(200,100,120))
+        with tempfile.TemporaryDirectory() as td,patch('sync.photo',side_effect=photo):
+            with self.assertRaises(ValueError):sync.inspect_photos(products,Path(td))
 
     def test_sku_is_not_visible_but_stays_searchable(self):
         import pikepdf
